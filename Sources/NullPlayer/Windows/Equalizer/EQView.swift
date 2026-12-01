@@ -21,10 +21,10 @@ class EQView: NSView {
     private var isAuto = false
     
     /// Preamp value (-12 to +12)
-    private var preamp: Float = 0
+    private(set) var preamp: Float = 0
     
     /// Band values (-12 to +12)
-    private var bands: [Float] = Array(repeating: 0, count: 10)
+    private(set) var bands: [Float] = Array(repeating: 0, count: 10)
     
     /// Currently dragging slider index (-1 = preamp, 0-9 = bands)
     private var draggingSlider: Int?
@@ -104,6 +104,26 @@ class EQView: NSView {
         // (Phase 16); the style is re-derived on each draw, so a repaint is the whole job.
         NotificationCenter.default.addObserver(self, selector: #selector(skinDidChange),
                                                name: .hostedSurfaceStyleDidChange, object: nil)
+        // An AIMP skin's EQ key switched it (`AudioEngine.switchEQ(on:)`): the ON key follows.
+        NotificationCenter.default.addObserver(self, selector: #selector(equalizerSwitched),
+                                               name: .equalizerSwitched, object: WindowManager.shared.audioEngine)
+        // An AIMP skin's EQ menu set a preset: the sliders and curve show its gains.
+        NotificationCenter.default.addObserver(self, selector: #selector(equalizerGainsChanged),
+                                               name: .equalizerGainsChanged, object: WindowManager.shared.audioEngine)
+    }
+
+    @objc private func equalizerGainsChanged() {
+        let engine = WindowManager.shared.audioEngine
+        preamp = engine.getPreamp()
+        for i in bands.indices { bands[i] = engine.getEQBand(i) }
+        needsDisplay = true
+    }
+
+    @objc private func equalizerSwitched() {
+        let enabled = WindowManager.shared.audioEngine.isEQEnabled()
+        guard enabled != isEnabled else { return }
+        isEnabled = enabled
+        needsDisplay = true
     }
     
     /// Handle track change for Auto EQ
@@ -773,7 +793,7 @@ class EQView: NSView {
         let metrics = self.metrics
         if metrics.onOff.contains(skinPoint) {
             isEnabled.toggle()
-            WindowManager.shared.audioEngine.setEQEnabled(isEnabled)
+            WindowManager.shared.audioEngine.switchEQ(on: isEnabled)
             needsDisplay = true
             return
         }

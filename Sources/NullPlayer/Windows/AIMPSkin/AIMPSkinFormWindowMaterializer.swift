@@ -1,0 +1,357 @@
+import AppKit
+
+/// One borderless window per skin form the skin has open beside its deck (speakers, an amplifier, the
+/// skin's equalizer unit, its playlist or library), every one drawing from the skin's one runtime.
+///
+/// Modelled on `WMPViewWindowMaterializer`:
+/// - **The deck is the controller's window.** It is never made, placed or ordered out here.
+/// - **Views are made with the skin, windows when first wanted.** Each form's view attaches to the
+///   runtime as the skin loads, so whether it draws anything (`hasContent`) is known before it is
+///   asked for; its window is made the first time the form is visible, undocked and has content
+///   while the deck shows. A form no one opens has no window, so nothing docks, minimizes, raises or
+///   snaps to it.
+/// - **Placed once:** where the user last left it (`AIMPSkinStore`), else where the skin declares
+///   (`AIMPSkin.Companion.origin`, the `Schema.xml` `Placement` or the layout's side), then always
+///   `WindowManager.rescuedOrigin`, so a window never opens out of reach. `AIMP_PLACE_TRACE=1` logs it.
+/// - **Docking is `WindowManager`'s:** the windows are snap targets of its AIMP branch
+///   (`materializedAuxiliaryWindows`), so a drag of the deck carries them and a drag of one snaps it.
+/// - **A form in a dock site has no window:** the renderer draws it in its site, and its `Visible` key
+///   shows or hides it there (`AIMPSkinDockSites`).
+///
+/// Per skin, the runtime's `AIMPSkinStore.Skin` keeps each window's top-left and whether each form
+/// other than the playlist and library was last shown. Those two follow NullPlayer's playlist and
+/// library, whose state is `AppStateManager`'s (`SkinSurfaceRouter`).
+@MainActor
+final class AIMPSkinFormWindowMaterializer: NSObject, NSWindowDelegate {
+    private struct FormWindow {
+        let window: SkinnedBorderlessWindow
+        var hasBeenPlaced = false
+        /// Whether the form was wanted on screen at the last `update`: a window the user minimized
+        /// while it stays wanted is left so, and restored only when the form is shown anew.
+        var wasWanted = false
+    }
+
+    /// Every form that opens a window of its own, by name, drawing whether shown or not.
+    private var views: [String: AIMPSkinMainView] = [:]
+    /// The windows made so far, by form name.
+    private var windows: [String: FormWindow] = [:]
+    private weak var runtime: AIMPSkinRuntime?
+    /// What is kept of the skin running (its runtime's); nil while none is up, or for one that keeps nothing.
+    private var records: AIMPSkinStore.Skin?
+    /// Whether each recordable form was last shown, as stored for this skin.
+    private var recorded: [String: Bool] = [:]
+    /// On while a skin's forms are made (`rebuild`), off once they go (`teardown`), so a teardown's
+    /// hides are never recorded. A skin's carry of the playlist and library is not either: those two
+    /// forms are never recorded (`isRecordable`).
+    private var recordsVisibility = false
+    /// A form's window was ordered out (`update`): the library browser it may hold goes back to a view
+    /// still on screen.
+    var onFormHidden: ((AIMPSkinMainView) -> Void)?
+
+    /// The form windows made so far, shown or not, for `WindowManager`'s AIMP branches.
+    var materializedAuxiliaryWindows: [NSWindow] { windows.values.map(\.window) }
+
+    /// The window showing `form`, if it has one yet.
+    func window(for form: String) -> NSWindow? { windows[form]?.window }
+
+    // MARK: - The skin's forms
+
+    /// Makes a view for each of the forms of `runtime`'s skin that opens a window (none for nil),
+    /// drawing from `runtime` at `scale`, answering to `delegate` as the deck's view does (its menus:
+    /// Teac Audio System's PRESETS key is on its equalizer window). The outgoing skin's are put away
+    /// first (`teardown`). What is kept of the skin is the runtime's (`AIMPSkinRuntime.records`).
+    func rebuild(runtime: AIMPSkinRuntime?, scale: CGFloat, delegate: AIMPSkinMainViewDelegate?) {
+        precondition(views.isEmpty && windows.isEmpty, "rebuild after teardown")
+        self.runtime = runtime
+        records = runtime?.records
+        recorded = records?.visibility ?? [:]
+        for companion in runtime?.skin.companions ?? [] where companion.opensWindow {
+            let view = AIMPSkinMainView()
+            view.formName = companion.name
+            // Until it has a window it draws only to measure what it shows.
+            view.drawsWithoutWindow = false
+            view.delegate = delegate
+            view.runtime = runtime
+            view.uiScale = scale
+            views[companion.name] = view
+        }
+        recordsVisibility = runtime != nil
+    }
+
+    /// Seeds `state` with whether each form other than the playlist and library was last shown with
+    /// this skin. A form never recorded keeps the skin's own `InitialVisible`. Run before the skin's
+    /// load scripts, which may still change it.
+    func restoreVisibility(of skin: AIMPSkin, into state: inout AIMPSkinState) {
+        for companion in skin.companions where Self.isRecordable(companion, of: skin) {
+            if let visible = recorded[companion.name.lowercased()] { state.script[companion.name].visible = visible }
+        }
+    }
+
+    /// Orders out and forgets the skin's windows and views. The deck's window is the controller's and
+    /// is left alone.
+    func teardown() {
+        recordsVisibility = false
+        for form in windows.values {
+            form.window.orderOut(nil)
+            form.window.delegate = nil
+            form.window.contentView = nil
+        }
+        for view in views.values { view.runtime = nil }
+        windows = [:]
+        views = [:]
+        runtime = nil
+        records = nil
+        recorded = [:]
+    }
+
+    /// Shows the forms `flow` has visible, undocked and drawing something while the deck shows, making
+    /// each form's window the first time; hides the rest. Records which forms are shown while the
+    /// skin's forms are up (`recordsVisibility`).
+    func update(_ flow: AIMPSkinDataflow, deck: NSWindow) {
+        deckWindow = deck
+        for (name, view) in views {
+            let visible = flow.isVisible(name)
+            if recordsVisibility { record(visible, form: name, skin: flow.skin) }
+            let wanted = deck.isVisible && visible && !flow.isDocked(name) && view.hasContent
+            let wasWanted = windows[name]?.wasWanted ?? false
+            windows[name]?.wasWanted = wanted
+            // Minimized by the user, it reads as not visible: a state change (a timer, an animator)
+            // must not bring it back while nothing asked for it again.
+            if wanted, wasWanted, windows[name]?.window.isMiniaturized == true { continue }
+            // One no longer wanted goes, minimized or not: out of the Dock too.
+            let shown = windows[name].map { $0.window.isVisible || ($0.window.isMiniaturized && wasWanted) } ?? false
+            guard wanted != shown else { continue }
+            guard wanted else {
+                windows[name]?.window.orderOut(nil)
+                onFormHidden?(view)
+                continue
+            }
+            // Off screen it was not drawn (`AIMPSkinRuntime.tick`): it shows a frame of now.
+            view.renderNow()
+            let window = windows[name]?.window ?? materialize(name, view: view, flow: flow)
+            windows[name]?.wasWanted = true
+            Self.fit(window, to: view)
+            if windows[name]?.hasBeenPlaced == false, let form = flow.skin.companions.first(where: { $0.name == name }) {
+                windows[name]?.hasBeenPlaced = true
+                place(window, as: form, beside: deck, scale: view.uiScale)
+            }
+            if window.isMiniaturized { window.deminiaturize(nil) } else { window.orderFront(nil) }
+            // Its lists were reported before its window showed, which the library browser refuses
+            // while the deck holds it (`AIMPSkinLibraryHost.libraryArea`); on screen, it may take it.
+            view.reportLibraryArea()
+        }
+    }
+
+    /// The form's window, made once, showing its view.
+    private func materialize(_ name: String, view: AIMPSkinMainView, flow: AIMPSkinDataflow) -> SkinnedBorderlessWindow {
+        let window = SkinnedBorderlessWindow(contentRect: NSRect(origin: .zero, size: view.displaySize),
+                                             styleMask: [.borderless, .miniaturizable], backing: .buffered, defer: true)
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        // In the space its frames are drawn in, as the main window (`AIMPSkinMainWindowController`).
+        window.colorSpace = .sRGB
+        // The view casts the skin's own shadow, from what it draws (`SkinWindowShadow`).
+        window.hasShadow = false
+        window.isReleasedWhenClosed = false
+        window.title = flow.skin.companions.first { $0.name == name }?.title ?? name
+        window.setAccessibilityIdentifier("AIMPSkinForm_\(name)")
+        window.delegate = self
+        window.contentView = AIMPSkinWindowContent(skin: view)
+        windows[name] = FormWindow(window: window)
+        return window
+    }
+
+    /// Whether `form`'s shown or hidden is kept per skin: the playlist and library follow NullPlayer's,
+    /// and a form docked in the deck starts as AIMP starts it (FLAT DARK's equalizer page, recorded
+    /// hidden, opened on its "Restore" placeholder).
+    private static func isRecordable(_ form: AIMPSkin.Companion, of skin: AIMPSkin) -> Bool {
+        form.opensWindow && form.role == .other && !skin.index.startsDocked(form.name)
+    }
+
+    private func record(_ visible: Bool, form name: String, skin: AIMPSkin) {
+        guard let records, recorded[name.lowercased()] != visible,
+              let form = skin.companions.first(where: { $0.name == name }), Self.isRecordable(form, of: skin) else { return }
+        recorded[name.lowercased()] = visible
+        records.setVisibility(visible, window: name)
+    }
+
+    // MARK: - Size and place
+
+    /// Every form's view reports its library area again (`AIMPSkinMainView.reportLibraryArea`).
+    func reportLibraryAreas() {
+        for view in views.values { view.reportLibraryArea() }
+    }
+
+    /// What `view` shows changed size: its form's window, once it has one, refits.
+    func fitWindow(of view: AIMPSkinMainView) {
+        guard let name = view.formName, views[name] === view, let window = windows[name]?.window else { return }
+        Self.fit(window, to: view)
+    }
+
+    /// The visible frame of `size` whose top-left corner stood `place` from the deck's, the place
+    /// grown `ratio` times, beside the deck's visible frame `deck` now.
+    static func kept(_ place: CGPoint, by ratio: CGFloat, beside deck: NSRect, size: NSSize) -> NSRect {
+        NSRect(x: deck.minX + place.x * ratio, y: deck.maxY + place.y * ratio - size.height, width: size.width, height: size.height)
+    }
+
+    /// Where each shown form window stands from `deck`: its visible top-left corner from the deck's
+    /// (`WindowManager.dockingFrame(of:)`), taken before the UI scale changes.
+    func placesFromDeck(_ deck: NSWindow) -> [String: CGPoint] {
+        let manager = WindowManager.shared
+        let deckFrame = manager.dockingFrame(of: deck)
+        var places: [String: CGPoint] = [:]
+        for (name, form) in windows where form.window.isVisible {
+            let frame = manager.dockingFrame(of: form.window)
+            places[name] = CGPoint(x: frame.minX - deckFrame.minX, y: frame.maxY - deckFrame.maxY)
+        }
+        return places
+    }
+
+    /// The UI scale changed: every form draws and fits at it. Given `places` (`placesFromDeck`, at the
+    /// old scale) and the `deck` refitted, each form keeps its place from the deck, grown or shrunk
+    /// `ratio` times as the windows are: a form docked to the deck's edge stays docked to it, one
+    /// apart keeps its gap in proportion (Kantaris's speakers either side of its deck, at 50 % and
+    /// 100 %).
+    func apply(scale: CGFloat, keeping places: [String: CGPoint] = [:], by ratio: CGFloat = 1, beside deck: NSWindow? = nil) {
+        for view in views.values { view.uiScale = scale }
+        let manager = WindowManager.shared
+        let deckFrame = deck.map(manager.dockingFrame(of:))
+        for (name, form) in windows {
+            guard let view = views[name] else { continue }
+            Self.fit(form.window, to: view)
+            guard let deckFrame, let place = places[name], ratio.isFinite, ratio > 0 else { continue }
+            let frame = Self.kept(place, by: ratio, beside: deckFrame, size: manager.dockingFrame(of: form.window).size)
+            // A programmatic move: `windowDidMove` would otherwise snap the kept place to a screen edge.
+            manager.withProgrammaticWindowFrameChange {
+                form.window.setFrameOrigin(WindowManager.windowFrame(forDockingFrame: frame, insets: manager.dockingInsets(of: form.window)).origin)
+            }
+        }
+    }
+
+    /// Sizes `window` to what `view` shows at its scale, holding its top-left corner: the deck's and
+    /// every form window's fit.
+    static func fit(_ window: NSWindow, to view: AIMPSkinMainView) {
+        let topLeft = NSPoint(x: window.frame.minX, y: window.frame.maxY)
+        window.setContentSize(NSSize(width: view.displaySize.width * view.uiScale, height: view.displaySize.height * view.uiScale))
+        window.setFrameTopLeftPoint(topLeft)
+        window.invalidateSkinShadowShape("fit")
+    }
+
+    /// The deck the forms stand beside, as `update` last gave it: where a moved form's place is kept from.
+    private weak var deckWindow: NSWindow?
+
+    /// The window's one placement: where the user last left it beside the deck; else where the skin opens it beside
+    /// the deck (`clearOf` keeps it wholly on the deck's screen and off the skin's other windows).
+    /// Last, a window out of reach is moved onto a screen. The skin's places are by the windows'
+    /// visible edges (`WindowManager.dockingFrame(of:)`), as they dock: beside the deck is touching it.
+    private func place(_ window: NSWindow, as form: AIMPSkin.Companion, beside deck: NSWindow, scale: CGFloat) {
+        let manager = WindowManager.shared
+        var origin: NSPoint
+        if let offset = records?.offset(window: form.name) {
+            origin = NSPoint(x: deck.frame.minX + offset.x, y: deck.frame.maxY + offset.y - window.frame.height)
+        } else {
+            let deckFrame = manager.dockingFrame(of: deck)
+            var frame = manager.dockingFrame(of: window)
+            frame.origin = form.origin(size: frame.size, beside: deckFrame, scale: scale)
+            if let screen = (deck.screen ?? NSScreen.main)?.visibleFrame {
+                let others = windows.values.map(\.window).filter { $0 !== window && $0.isVisible }.map(manager.dockingFrame(of:))
+                frame = Self.clearOf(others, frame, on: screen, deck: deckFrame)
+            }
+            origin = WindowManager.windowFrame(forDockingFrame: frame, insets: manager.dockingInsets(of: window)).origin
+        }
+        window.setFrameOrigin(origin)
+        if let rescued = WindowManager.shared.rescuedOrigin(for: window) { window.setFrameOrigin(rescued) }
+        let trace = PlayerUIControllerFamily.aimp.placeTrace
+        if trace.isOn { NSLog("[%@/place] %@ %@", trace.tag, form.name, NSStringFromRect(window.frame)) }
+    }
+
+    /// `frame` where the skin puts it, kept wholly on `screen` (Red Bias 2.0's skin settings under its
+    /// 1,030-px deck; Tascam Fireone's playlist and library under a deck near the screen's foot). Where
+    /// that covers one of `others`, the skin's windows already open (two forms it opens below the
+    /// deck at the same place), or, once moved onto the screen, the `deck` it was meant to stand
+    /// beside, it goes beside that window instead, right then left, at the first place on the screen
+    /// clear of them all. With no such place, clear of `others` alone; with none, where the skin put it.
+    static func clearOf(_ others: [NSRect], _ frame: NSRect, on screen: NSRect, deck: NSRect) -> NSRect {
+        let wanted = WindowPlacement.rescued(frame, into: screen)
+        // Where the skin's own spot overlaps the deck it is the skin's (a lid standing on it).
+        if wanted != frame, let clear = firstClear(of: others + [deck], from: wanted, on: screen) { return clear }
+        return firstClear(of: others, from: wanted, on: screen) ?? wanted
+    }
+
+    /// The first place on `screen` clear of `occupied`, from `start`, stepping beside whatever is in
+    /// the way, right then left; nil when there is none.
+    private static func firstClear(of occupied: [NSRect], from start: NSRect, on screen: NSRect) -> NSRect? {
+        var tried = Set<String>()
+        var queue = [start]
+        while !queue.isEmpty, tried.count < 64 {
+            let candidate = queue.removeFirst()
+            guard tried.insert(NSStringFromRect(candidate)).inserted, screen.contains(candidate) else { continue }
+            let blocking = occupied.filter { $0.intersects(candidate) }
+            if blocking.isEmpty { return candidate }
+            for other in blocking {
+                queue.append(NSRect(x: other.maxX, y: candidate.minY, width: candidate.width, height: candidate.height))
+                queue.append(NSRect(x: other.minX - candidate.width, y: candidate.minY, width: candidate.width, height: candidate.height))
+            }
+        }
+        return nil
+    }
+
+    // MARK: - The context menu
+
+    /// The forms that draw anything, checked while shown, for the context menu (AIMP lists them in
+    /// its own), whether or not their window was ever made; choosing one shows or hides it.
+    func menuItems(_ flow: AIMPSkinDataflow, toggle: @escaping (String, Bool) -> Void) -> [NSMenuItem] {
+        flow.skin.companions.compactMap { form in
+            guard views[form.name]?.hasContent == true else { return nil }
+            let visible = flow.isVisible(form.name)
+            let item = ClosureMenuItem(title: form.title) { toggle(form.name, !visible) }
+            item.state = visible ? .on : .off
+            return item
+        }
+    }
+
+    // MARK: - NSWindowDelegate, form windows only
+
+    /// The deck keeps `AIMPSkinMainWindowController` as its delegate, so every callback here is a
+    /// form window's.
+    private func form(of window: NSWindow) -> String? {
+        windows.first { $0.value.window === window }?.key
+    }
+
+    /// The close command hides the form, as its own close key does.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard let name = form(of: sender) else { return true }
+        runtime?.setVisible(name, false)
+        return false
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, let name = form(of: window),
+              windows[name]?.hasBeenPlaced == true, window.isVisible else { return }
+        // **Not while the user drags it:** `WindowManager` has put the drag through `windowWillMove`
+        // and set the origin itself, and running it again from here would move its docked group a
+        // second time (`WMPViewWindowMaterializer` carries the same guard).
+        if !WindowManager.shared.isWindowDragInProgress {
+            WindowManager.shared.applySnappedPosition(window, to: WindowManager.shared.windowWillMove(window, to: window.frame.origin))
+        }
+        WindowManager.shared.postWindowLayoutDidChange()
+        if let deck = deckWindow {
+            records?.setOffset(CGPoint(x: window.frame.minX - deck.frame.minX, y: window.frame.maxY - deck.frame.maxY), window: name)
+        }
+    }
+
+    /// A form window brought forward brings the deck and the rest with it, a turn later, once a
+    /// click-activation has finished (W273).
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, form(of: window) != nil else { return }
+        DispatchQueue.main.async { [weak window] in
+            guard let window, window.isKeyWindow else { return }
+            WindowManager.shared.bringAllWindowsToFront(keepingWindowOnTop: window)
+        }
+    }
+
+    /// Covered or uncovered: the skin's clock runs only while one of its windows is seen.
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        runtime?.updateClock()
+    }
+}

@@ -1,0 +1,96 @@
+import AppKit
+import XCTest
+@testable import NullPlayer
+
+/// `AIMPSkinAudioEngineHost`: what the skin reads of the player, and where its actions go.
+@MainActor
+final class AIMPSkinAudioEngineHostTests: XCTestCase {
+    /// Two snapshots of an unchanged player are equal, so the runtime skips the second
+    /// (`AIMPSkinRuntime.update(player:)`): the date for `%DC` is the day, not the instant, which
+    /// made every snapshot new and ran a frame for each.
+    func testAnUnchangedPlayerSnapshotsEqual() {
+        _ = NSApplication.shared
+        let host = AIMPSkinAudioEngineHost(engine: AudioEngine()) {}
+        defer { host.stop() }
+        // The clock moves each second: taken within one second, nothing else moved.
+        var equal = false
+        for _ in 0..<3 where !equal {
+            let first = host.snapshot(), second = host.snapshot()
+            equal = first.timeOfDay != second.timeOfDay || first == second
+            if first.timeOfDay == second.timeOfDay { XCTAssertEqual(first, second) }
+        }
+        XCTAssertNotNil(host.snapshot().today, "the day is still there for %DC")
+    }
+
+    /// While a video plays, the skin's transport keys act on it, as NullPlayer's own windows' do;
+    /// nothing else is the video's.
+    func testTheTransportKeysAreTheVideosWhileOnePlays() {
+        XCTAssertEqual(AIMPSkinAudioEngineHost.videoTransport(.playerPlay), .play)
+        XCTAssertEqual(AIMPSkinAudioEngineHost.videoTransport(.playerPlayPause), .pause)
+        XCTAssertEqual(AIMPSkinAudioEngineHost.videoTransport(.playerPause), .pause)
+        XCTAssertEqual(AIMPSkinAudioEngineHost.videoTransport(.playerStop), .stop)
+        XCTAssertEqual(AIMPSkinAudioEngineHost.videoTransport(.playerPrevTrack), .previous)
+        XCTAssertEqual(AIMPSkinAudioEngineHost.videoTransport(.playerNextTrack), .next)
+        XCTAssertNil(AIMPSkinAudioEngineHost.videoTransport(.playerVolumeUp))
+        XCTAssertNil(AIMPSkinAudioEngineHost.videoTransport(.playerSeekForward))
+    }
+
+    /// The skin's EQ key switches the equalizer as NullPlayer's EQ window's ON key does
+    /// (`AudioEngine.switchEQ(on:)`), so that window hears it; switched from that window (or a menu),
+    /// the skin hears it at once, stopped or not.
+    func testTheEqualizerKeyAndTheEQWindowSwitchTheSameWay() {
+        _ = NSApplication.shared
+        let engine = AudioEngine()
+        engine.setEQEnabled(false)
+        var refreshed = 0
+        let host = AIMPSkinAudioEngineHost(engine: engine) { refreshed += 1 }
+        defer { host.stop() }
+
+        let announced = expectation(forNotification: .equalizerSwitched, object: engine)
+        host.perform(.action(.equalizerSwitch), window: nil)
+        wait(for: [announced], timeout: 2)
+        XCTAssertTrue(engine.isEQEnabled())
+        XCTAssertTrue(host.snapshot().eqEnabled, "the key's State reads it")
+
+        let before = refreshed
+        engine.switchEQ(on: false)
+        let heard = expectation(description: "the skin refreshes")
+        DispatchQueue.main.async { heard.fulfill() }
+        wait(for: [heard], timeout: 2)
+        XCTAssertGreaterThan(refreshed, before, "switched elsewhere, the skin refreshes")
+        XCTAssertFalse(host.snapshot().eqEnabled)
+
+        // Another engine's switch is not this skin's.
+        let other = AudioEngine()
+        let settled = refreshed
+        other.switchEQ(on: true)
+        let after = expectation(description: "a turn later")
+        DispatchQueue.main.async { after.fulfill() }
+        wait(for: [after], timeout: 2)
+        XCTAssertEqual(refreshed, settled)
+    }
+
+    /// A preset picked from an AIMP skin's EQ menu shows in NullPlayer's EQ window open beside it:
+    /// the window keeps its own copy of the gains, which the preset's engine writes did not reach.
+    func testAnAIMPEQMenuPresetShowsInTheEQWindow() throws {
+        _ = NSApplication.shared
+        let engine = WindowManager.shared.audioEngine
+        let (preamp, bands, enabled) = (engine.getPreamp(), (0..<10).map { engine.getEQBand($0) }, engine.isEQEnabled())
+        defer {
+            engine.setPreamp(preamp)
+            for (i, gain) in bands.enumerated() { engine.setEQBand(i, gain: gain) }
+            engine.setEQEnabled(enabled)
+        }
+        engine.setPreamp(0)
+        for i in 0..<10 { engine.setEQBand(i, gain: 0) }
+        let eq = EQView(frame: NSRect(x: 0, y: 0, width: 275, height: 116))
+        let menu = try XCTUnwrap(AIMPSkinMainWindowController.popupMenu(.equalizer, playlist: AIMPSkinPlaylistMenuTarget(), clickedRow: nil))
+        let index = try XCTUnwrap(menu.items.firstIndex { item in
+            EQPreset.allPresets.contains { $0.name == item.title && ($0.preamp != 0 || $0.bands.contains { $0 != 0 }) }
+        })
+        menu.performActionForItem(at: index)
+        XCTAssertTrue(eq.bands.contains { $0 != 0 } || eq.preamp != 0, "the preset's gains")
+        XCTAssertEqual(eq.preamp, engine.getPreamp(), accuracy: 0.001)
+        for i in 0..<10 { XCTAssertEqual(eq.bands[i], engine.getEQBand(i), accuracy: 0.001, "band \(i)") }
+    }
+}

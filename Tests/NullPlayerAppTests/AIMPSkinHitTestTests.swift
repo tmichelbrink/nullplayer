@@ -1,0 +1,223 @@
+import CoreGraphics
+import Foundation
+import XCTest
+@testable import NullPlayer
+
+/// What a click and a tooltip reach without a corpus: a key's clear pixels, a scroll view's bare
+/// face, and a target clipped by what holds it.
+final class AIMPSkinHitTestTests: XCTestCase {
+    func testAClickOnAKeysClearPixelsReachesTheKeyUnderIt() throws {
+        // Bento's logo: a 68-px About key, clear on its left, over its 29-px OPT key.
+        let context = try XCTUnwrap(CGContext(data: nil, width: 68, height: 39, bitsPerComponent: 8, bytesPerRow: 68 * 4,
+                                              space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        context.fill(CGRect(x: 39, y: 0, width: 29, height: 39))
+        let logo = try XCTUnwrap(context.makeImage())
+        let options = AIMPSkinTarget(control: .init(value: 1), name: "OPT", kind: .action(.options), rect: CGRect(x: 275, y: 127, width: 29, height: 14))
+        var about = AIMPSkinTarget(control: .init(value: 2), name: "About", kind: .action(.mainAbout), rect: CGRect(x: 273, y: 117, width: 68, height: 39))
+        about.pixels = AIMPAlphaMask(logo)
+
+        XCTAssertEqual(AIMPSkinTarget.topmost([options, about], at: CGPoint(x: 285, y: 134))?.name, "OPT")
+        XCTAssertEqual(AIMPSkinTarget.topmost([options, about], at: CGPoint(x: 330, y: 130))?.name, "About")
+        XCTAssertEqual(AIMPSkinTarget.topmost([options, about], at: CGPoint(x: 300, y: 150))?.name, "About",
+                       "clear with nothing under it: the key still takes it")
+        about.pixels = nil
+        XCTAssertEqual(AIMPSkinTarget.topmost([options, about], at: CGPoint(x: 285, y: 134))?.name, "About", "no picture: its rect")
+    }
+
+    /// A scroll view's own area takes the wheel but no click: a press on its bare face reaches no
+    /// target (the window moves), one on a key in it the key.
+    func testAClickOnAScrollViewsBareFaceReachesNoTarget() {
+        let area = AIMPSkinTarget(control: .init(value: Int.min), name: "View", kind: .viewScroll(view: "View", maxTop: 50, thumb: 0),
+                                  rect: CGRect(x: 0, y: 0, width: 100, height: 100))
+        let key = AIMPSkinTarget(control: .init(value: 1), name: "Key", kind: .action(.options), rect: CGRect(x: 10, y: 10, width: 20, height: 20))
+        XCTAssertNil(AIMPSkinTarget.topmost([area, key], at: CGPoint(x: 60, y: 60)))
+        XCTAssertEqual(AIMPSkinTarget.topmost([area, key], at: CGPoint(x: 15, y: 15))?.name, "Key")
+    }
+
+    /// A target cut by what holds it is in sight only where it shows, for the wheel and drags as for clicks.
+    func testAClippedTargetIsInSightOnlyWhereItShows() {
+        var slider = AIMPSkinTarget(control: .init(value: 1), name: "Slider", kind: .seek, rect: CGRect(x: 0, y: 0, width: 100, height: 10))
+        slider.visibleRect = CGRect(x: 0, y: 0, width: 50, height: 10)
+        XCTAssertTrue(slider.isInSight(at: CGPoint(x: 20, y: 5)))
+        XCTAssertFalse(slider.isInSight(at: CGPoint(x: 70, y: 5)), "the hidden half")
+        XCTAssertFalse(slider.hit(CGPoint(x: 70, y: 5)))
+    }
+
+    /// A mirrored key is hit as drawn: its pixels read mirrored the same way.
+    func testAMirroredMaskReadsMirrored() throws {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 4, height: 2, bitsPerComponent: 8, bytesPerRow: 16,
+                                              space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        // Top-left pixel only (Core Graphics' origin is the bottom left).
+        context.fill(CGRect(x: 0, y: 1, width: 1, height: 1))
+        let mask = try XCTUnwrap(AIMPAlphaMask(context.makeImage()))
+        XCTAssertTrue(mask.covers(0, 0))
+        XCTAssertFalse(mask.covers(3, 0))
+        let across = mask.flipped(x: true, y: false)
+        XCTAssertTrue(across.covers(3, 0))
+        XCTAssertFalse(across.covers(0, 0))
+        XCTAssertTrue(mask.flipped(x: true, y: true).covers(3, 1))
+        XCTAssertTrue(across.flipped(x: true, y: false).covers(0, 0), "mirrored twice is as drawn")
+    }
+
+    /// A control held in a panel that runs past its item takes no clicks past the item's edge: the
+    /// item is a window, and its children's children are inside it too.
+    @MainActor func testANestedControlTakesNoClicksPastItsItem() throws {
+        let skin = try AIMPSkinScriptTests.skin(form: """
+        <layout><items><item class="LayoutContainer" name="Main">
+          <properties><property name="SizeMinimal" value="200,100"/></properties>
+          <items><item class="LayoutContainer" name="Narrow">
+            <properties><property name="Alignment" value="laLeft"/><property name="SizeMinimal" value="50,100"/><property name="SizeMaximal" value="50,100"/></properties>
+            <controls><control class="Panel" name="Holder"><properties><property name="PlaceInfo" margins="0,0,0,0" Size="100,40"/></properties>
+              <controls>
+                <control class="Button" name="Inside"><properties><property name="Bindings"><link Source="acPlayerPlay" TargetPin="Action"/></property>
+                  <property name="PlaceInfo" margins="10,0,0,0" Size="30,20"/></properties></control>
+                <control class="Button" name="Past"><properties><property name="Bindings"><link Source="acPlayerStop" TargetPin="Action"/></property>
+                  <property name="PlaceInfo" margins="60,0,0,0" Size="30,20"/></properties></control>
+              </controls>
+            </control></controls>
+          </item></items>
+        </item></items></layout>
+        """)
+        let frame = try XCTUnwrap(AIMPSkinRenderer.frame(skin, size: CGSize(width: 200, height: 100), form: nil,
+                                                         host: AIMPSkinHostState(), state: AIMPSkinState()))
+        let past = try XCTUnwrap(frame.namedRects["Past"])
+        XCTAssertGreaterThanOrEqual(past.minX, 50, "laid out past the item's edge")
+        XCTAssertEqual(frame.target(at: CGPoint(x: 20, y: 10))?.name, "Inside")
+        XCTAssertNotEqual(frame.target(at: CGPoint(x: past.midX, y: past.midY))?.name, "Past")
+    }
+
+    /// A view's scroll bar held in a panel that runs past its item takes no clicks past the item's
+    /// edge either, though its target is made only once its view is laid out.
+    @MainActor func testANestedViewScrollBarTakesNoClicksPastItsItem() throws {
+        let skin = try AIMPSkinScriptTests.skin(form: """
+        <layout><items><item class="LayoutContainer" name="Main">
+          <properties><property name="SizeMinimal" value="200,100"/></properties>
+          <items>
+            <item class="LayoutContainer" name="Narrow">
+              <properties><property name="Alignment" value="laLeft"/><property name="SizeMinimal" value="50,100"/><property name="SizeMaximal" value="50,100"/></properties>
+              <controls><control class="Panel" name="Holder"><properties><property name="PlaceInfo" margins="0,0,0,0" Size="100,40"/></properties>
+                <controls>
+                  <control class="ScrollBar" name="Inside"><properties><property name="Bindings"><link Source="Sv" SourcePin="ScrollBarVert" TargetPin="Position"/></property>
+                    <property name="PlaceInfo" margins="10,0,0,0" Size="20,40"/></properties></control>
+                  <control class="ScrollBar" name="Past"><properties><property name="Bindings"><link Source="Sv" SourcePin="ScrollBarVert" TargetPin="Position"/></property>
+                    <property name="PlaceInfo" margins="60,0,0,0" Size="20,40"/></properties></control>
+                </controls>
+              </control></controls>
+            </item>
+            <item class="LayoutScrollView" name="Sv">
+              <properties><property name="Alignment" value="laRight"/><property name="SizeMinimal" value="50,100"/><property name="SizeMaximal" value="50,100"/></properties>
+            </item>
+          </items>
+        </item></items></layout>
+        """)
+        let frame = try XCTUnwrap(AIMPSkinRenderer.frame(skin, size: CGSize(width: 200, height: 100), form: nil,
+                                                         host: AIMPSkinHostState(), state: AIMPSkinState()))
+        let past = try XCTUnwrap(frame.namedRects["Past"])
+        XCTAssertGreaterThanOrEqual(past.minX, 50, "laid out past the item's edge")
+        XCTAssertEqual(frame.target(at: CGPoint(x: 20, y: 20))?.name, "SvScrollBar")
+        XCTAssertNil(frame.target(at: CGPoint(x: past.midX, y: past.midY)))
+    }
+
+    /// AIMP 5.40 opens a `PopupMenu` on the left button only on a key. On a display or panel (A4's
+    /// artist line and the display panels across its title bar, SL-1200's record label) the right
+    /// button opens it, and a left press moves the window as on the form's bare face.
+    @MainActor func testAPopupMenuOnADisplayOrPanelOpensOnTheRightButtonAndAPressMovesTheWindow() throws {
+        let skin = try AIMPSkinScriptTests.skin(form: """
+        <layout><items><item class="LayoutContainer" name="Main">
+          <properties><property name="SizeMinimal" value="200,100"/></properties>
+          <controls>
+            <control class="Panel" name="Display"><properties><property name="PopupMenu" value="pmDisplay"/>
+              <property name="PlaceInfo" margins="0,0,0,0" Size="200,40"/></properties></control>
+            <control class="TextDisplayEx" name="Artist"><properties><property name="PopupMenu" value="pmSort"/>
+              <property name="PlaceInfo" margins="0,50,0,0" Size="100,20"/></properties></control>
+            <control class="Button" name="Add"><properties><property name="PopupMenu" value="pmAdd"/>
+              <property name="PlaceInfo" margins="0,75,0,0" Size="20,20"/></properties></control>
+          </controls>
+        </item></items></layout>
+        """)
+        let frame = try XCTUnwrap(AIMPSkinRenderer.frame(skin, size: CGSize(width: 200, height: 100), form: nil,
+                                                         host: AIMPSkinHostState(), state: AIMPSkinState()))
+        let display = try XCTUnwrap(frame.target(at: CGPoint(x: 100, y: 20)))
+        XCTAssertEqual(display.name, "Display")
+        XCTAssertTrue(display.kind.movesWindow, "a press on the panel moves the window")
+        XCTAssertEqual(display.rightClick, .menu(nil), "a menu NullPlayer has none like: the player's")
+        let artist = try XCTUnwrap(frame.target(at: CGPoint(x: 10, y: 60)))
+        XCTAssertEqual(artist.name, "Artist")
+        XCTAssertTrue(artist.kind.movesWindow)
+        XCTAssertEqual(artist.rightClick, .menu(.sort))
+        let add = try XCTUnwrap(frame.target(at: CGPoint(x: 10, y: 85)))
+        XCTAssertEqual(add.name, "Add")
+        XCTAssertEqual(add.kind, .menu(.add), "a key opens its menu on a left click")
+        XCTAssertFalse(add.kind.movesWindow)
+        XCTAssertNil(add.rightClick)
+    }
+
+    /// A control held in a smaller one shows its tooltip only over the part that draws.
+    @MainActor func testAClippedControlsTooltipCoversOnlyWhatShows() throws {
+        let skin = try AIMPSkinScriptTests.skin(form: """
+        <layout><items><item class="LayoutContainer" name="Main">
+          <properties><property name="SizeMinimal" value="200,100"/></properties>
+          <controls><control class="Panel" name="Holder"><properties><property name="PlaceInfo" margins="10,10,0,0" Size="50,40"/></properties>
+            <controls><control class="Button" name="Child"><properties><property name="Bindings">
+              <link Source="acPlayerPlay" TargetPin="Action"/><link Source="acPlayerPlay" TargetPin="Hint"/></property>
+              <property name="PlaceInfo" margins="0,0,0,0" Size="100,20"/></properties></control></controls>
+          </control></controls>
+        </item></items></layout>
+        """)
+        let frame = try XCTUnwrap(AIMPSkinRenderer.frame(skin, size: CGSize(width: 200, height: 100), form: nil,
+                                                         host: AIMPSkinHostState(), state: AIMPSkinState()))
+        let child = try XCTUnwrap(frame.namedRects["Child"])
+        XCTAssertGreaterThan(child.width, 60, "the child is wider than its holder")
+        XCTAssertNotNil(frame.hint(at: CGPoint(x: child.minX + 5, y: child.midY)))
+        XCTAssertNil(frame.hint(at: CGPoint(x: child.minX + 70, y: child.midY)), "past the holder's edge, where it does not draw")
+    }
+
+    /// A knob is hit only on its mask's drawn pixels: Crysis 2 Nanosuite rings its transport keys
+    /// with a 150-px volume knob, listed after them, and a click in the ring's clear middle reaches
+    /// the key there, not the knob.
+    @MainActor func testAClickInARingKnobsClearMiddleReachesTheKeyInside() throws {
+        let skin = try AIMPSkinScriptTests.skin(form: """
+        <layout><items><item class="LayoutContainer" name="Main">
+          <properties><property name="SizeMinimal" value="100,40"/></properties>
+          <controls>
+            <control class="Button" name="Play"><properties><property name="Bindings"><link Source="acPlayerPlayPause" TargetPin="Action"/></property>
+              <property name="PlaceInfo" margins="45,15,0,0" Size="10,10"/><property name="Skin" value="Play.Skin"/></properties></control>
+            <control class="SliderMasked" name="Volume"><properties><property name="Bindings"><link Source="prvVolume" TargetPin="Action"/></property>
+              <property name="PlaceInfo" margins="30,0,0,0" Size="40,40"/><property name="Skin" value="Volume.Skin"/></properties></control>
+          </controls>
+        </item></items></layout>
+        """, files: [("Play.Skin.img", AIMPTestProject.picture(10, 10)), ("Volume.Skin.img", Self.ring())])
+        let frame = try XCTUnwrap(AIMPSkinRenderer.frame(skin, size: CGSize(width: 100, height: 40), host: AIMPSkinHostState(),
+                                                         state: AIMPSkinState()))
+        XCTAssertTrue(frame.targets.contains { if case .knob = $0.kind { $0.name == "Volume" } else { false } }, "the knob turns")
+        XCTAssertEqual(frame.target(at: CGPoint(x: 50, y: 20))?.name, "Play", "the ring's clear middle")
+        XCTAssertEqual(frame.target(at: CGPoint(x: 33, y: 20))?.name, "Volume", "on the ring")
+    }
+
+    /// A 40x40 knob strip, two frames stacked: a grey ring, then its mask, the same ring grey by
+    /// angle (4 px wide, clear inside and out).
+    private static func ring() -> Data {
+        let (side, frames) = (40, 2)
+        var pixels = Data(count: side * side * frames * 4)
+        for frame in 0..<frames {
+            for y in 0..<side {
+                for x in 0..<side {
+                    let distance = ((Double(x) - 19.5) * (Double(x) - 19.5) + (Double(y) - 19.5) * (Double(y) - 19.5)).squareRoot()
+                    guard distance >= 16, distance < 20 else { continue }
+                    let at = ((frame * side + y) * side + x) * 4
+                    let grey = UInt8(frame == 0 ? 128 : (atan2(Double(y) - 19.5, Double(x) - 19.5) + .pi) / (2 * .pi) * 255)
+                    pixels[at] = grey; pixels[at + 1] = grey; pixels[at + 2] = grey; pixels[at + 3] = 255
+                }
+            }
+        }
+        var data = Data("ACLIMG32".utf8) + Data(count: 8)
+        data += Data("bits".utf8) + AIMPTestProject.u32(12 + pixels.count)
+        data += AIMPTestProject.u32(0) + AIMPTestProject.u32(side) + AIMPTestProject.u32(side * frames) + pixels
+        data += Data("layt".utf8) + AIMPTestProject.u32(5) + Data([1]) + AIMPTestProject.u32(frames)
+        return data
+    }
+}

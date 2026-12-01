@@ -17,7 +17,7 @@ class ContextMenuBuilder {
     /// decision, not a default*.
     static func supportsSkinnedAuxiliaryWindows(for mode: PlayerUIMode) -> Bool {
         switch mode.controllerFamily {
-        case .classic, .nullPlayerModern, .winampModern, .wmp, .audion, .sonique, .cube: return true
+        case .classic, .nullPlayerModern, .winampModern, .wmp, .audion, .sonique, .aimp, .cube: return true
         }
     }
     
@@ -182,6 +182,7 @@ class ContextMenuBuilder {
         menu.addItem(buildWindowItem("Equalizer Studio", visible: wm.isEqualizerStudioVisible, action: #selector(MenuActions.toggleEqualizerStudio)))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(buildWindowItem("Visualizations", visible: wm.isProjectMVisible, action: #selector(MenuActions.toggleProjectM), enabled: supportsSkinnedAuxiliaryWindows))
+        menu.addItem(buildWindowItem("Viz Cube", visible: VizCubeWindowController.isVisible, action: #selector(MenuActions.toggleVizCube)))
         menu.addItem(buildWindowItem("Spectrum Analyzer", visible: wm.isSpectrumVisible, action: #selector(MenuActions.toggleSpectrum), enabled: supportsSkinnedAuxiliaryWindows))
         menu.addItem(buildWindowItem("Cava", visible: wm.isCavaVisible, action: #selector(MenuActions.toggleCava), enabled: supportsSkinnedAuxiliaryWindows))
         menu.addItem(buildWindowItem("Waveform", visible: wm.isWaveformVisible, action: #selector(MenuActions.toggleWaveform), enabled: supportsSkinnedAuxiliaryWindows))
@@ -865,6 +866,9 @@ class ContextMenuBuilder {
         if AppCapabilities.supports(.soniqueSkinMode) {
             uiMenu.addItem(skinFamilyItem(.sonique, menu: buildSoniqueSkinsMenu()))
         }
+        if AppCapabilities.supports(.aimpSkinMode) {
+            uiMenu.addItem(skinFamilyItem(.aimp, menu: buildAIMPSkinsMenu()))
+        }
         if AppCapabilities.supports(.cubeMode) {
             uiMenu.addItem(skinFamilyItem(.cube, menu: CubeWindowController.familyMenu()))
         }
@@ -912,6 +916,10 @@ class ContextMenuBuilder {
         windowItem.target = MenuActions.shared
         windowItem.state = wm.isProjectMVisible ? .on : .off
         visMenu.addItem(windowItem)
+        let cubeItem = NSMenuItem(title: "Viz Cube", action: nil, keyEquivalent: "")
+        cubeItem.submenu = VizCubeWindowController.cubeMenu()
+        cubeItem.state = VizCubeWindowController.isVisible ? .on : .off
+        visMenu.addItem(cubeItem)
         visMenu.addItem(NSMenuItem.separator())
 
         if let liveMenu = wm.buildVisualizationMenu() {
@@ -3232,6 +3240,8 @@ class MenuActions: NSObject {
         WindowManager.shared.togglePlexBrowser()
     }
     
+    @objc func toggleVizCube() { VizCubeWindowController.toggle() }
+
     @objc func toggleProjectM() {
         WindowManager.shared.toggleProjectM()
     }

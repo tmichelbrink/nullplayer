@@ -1,0 +1,224 @@
+import AppKit
+
+/// A form's size in skin pixels and how the user sizes it: the natural size it is never drawn
+/// below, the band along its right and bottom edges a drag sizes it from, a sizing drag under way,
+/// and the size maximize goes back to. The view applies it (`AIMPSkinMainView+Sizing`).
+struct AIMPSkinSizing {
+    /// The form's size in skin pixels.
+    var canvas: CGSize
+    /// The form's natural size, the smallest it is drawn at.
+    private(set) var minimum: CGSize
+    /// How near the right and bottom edges a drag sizes the form, in skin pixels; nil for a form
+    /// of fixed size.
+    private(set) var edge: CGFloat?
+    /// A drag sizing the window: where it started on screen, the size then, the edges it moves.
+    var drag: (start: NSPoint, size: CGSize, right: Bool, bottom: Bool)?
+    /// The size to go back to from maximized; nil while not maximized.
+    private(set) var unmaximized: CGSize?
+    /// Where the window's top-left corner was before it maximized (screen points), to go back to.
+    private var unmaximizedTopLeft: NSPoint?
+    /// The width the view shown holds the window to (`AllowResizeByWidth` False: Bento's basic
+    /// view): the user sizes only its height. Nil when the width is free.
+    private(set) var fixedWidth: CGFloat?
+    /// The width the pages shown drew at when last measured (`apply`).
+    private var shownWidth: CGFloat?
+    /// The skin's own limits (`AIMPSkinIndex.Sizing`): the largest it lets the form grow, a side 0
+    /// four times the natural one, and the sides it locks at the natural size.
+    private var skinMaximum: CGSize?
+    private var locksWidth = false
+    private var locksHeight = false
+
+    /// A form `minimum` at its natural size, sizable from a band `edge` wide (nil: fixed); `load`
+    /// sizes a skin's.
+    init(minimum: CGSize = AIMPSkinMainView.unskinnedSize, edge: CGFloat? = nil) {
+        self.minimum = minimum
+        self.edge = edge
+        canvas = minimum
+    }
+
+    /// Sizes the form `formName` (nil: the main form) of `skin`, or the unskinned panel: its natural
+    /// size, else for a form the user may size the size they last gave it (`saved`), else the skin's own.
+    mutating func load(_ skin: AIMPSkin?, form formName: String?, saved: CGSize? = nil) {
+        minimum = skin?.naturalSize(form: formName) ?? AIMPSkinMainView.unskinnedSize
+        let declared = skin?.index.sizing[formName ?? ""]
+        edge = declared?.edge
+        skinMaximum = declared?.maximum
+        locksWidth = declared?.locksWidth ?? false
+        locksHeight = declared?.locksHeight ?? false
+        shownWidth = nil
+        // The last skin's maximize and drag are not this one's: restoring from them gave it the
+        // last skin's size, and kept it as its own.
+        unmaximized = nil
+        drag = nil
+        fixedWidth = skin.flatMap { AIMPSkinRenderer.fixedWidth($0, form: formName, state: AIMPSkinState()) }
+        let initial = skin.flatMap { AIMPSkinRenderer.initialSize($0, form: formName, natural: minimum) }
+        canvas = edge == nil ? minimum : saved.map(clamped) ?? initial.map(clamped) ?? minimum
+    }
+
+    // MARK: - Refitting to what the skin's state shows
+
+    /// What a refit measures of the skin, taken on the main thread (`refit`) and measured on the AIMP
+    /// queue (`measure`): the layouts, picture decodes and text setting a measure costs never run on
+    /// the main thread. `apply` then sizes the form by what was measured.
+    struct Refit: Sendable {
+        let skin: AIMPSkin
+        let form: String?
+        let state: AIMPSkinState
+        /// What is measured: a form the user sizes, after a page turned; a fixed one, after an item
+        /// was shown or hidden.
+        let kind: Kind
+
+        enum Kind: Sendable {
+            /// `measuresStartWidth`: the width its start pages draw at is still to be measured
+            /// (`shownWidth` nil: no turn yet).
+            case pages(measuresStartWidth: Bool)
+            /// Grown from its natural size, `natural`.
+            case shown(natural: CGSize)
+        }
+    }
+
+    /// What `measure` found.
+    enum Measure: Sendable {
+        /// A form the user sizes: its natural size on the pages `state` shows (nil: none), the width
+        /// those pages draw at side by side, the width its start pages draw at (when asked), and the
+        /// width the view shown holds it to (nil: free).
+        case pages(natural: CGSize?, shownWidth: CGFloat, startWidth: CGFloat?, fixedWidth: CGFloat?)
+        /// A fixed form: its size grown for the items shown (`AIMPSkinRenderer.fittedSize`).
+        case shown(fitted: CGSize)
+        /// Nothing to size by: a form the skin does not have.
+        case none
+    }
+
+    /// What to measure for the form `formName` of `skin` once `state` turned a page (`pages`) or
+    /// showed or hid an item (`shown`): a form the user sizes takes a page turn (Bento's basic and
+    /// advanced views), a fixed one an item shown (Cassette-3D's VU meter panel). Nil when neither
+    /// applies.
+    func refit(_ skin: AIMPSkin?, form formName: String?, state: AIMPSkinState, pages: Bool, shown: Bool) -> Refit? {
+        guard let skin else { return nil }
+        if edge != nil {
+            guard pages else { return nil }
+            return Refit(skin: skin, form: formName, state: state, kind: .pages(measuresStartWidth: shownWidth == nil))
+        }
+        guard shown else { return nil }
+        return Refit(skin: skin, form: formName, state: state, kind: .shown(natural: minimum))
+    }
+
+    /// Measures `refit`, on whatever thread calls it: the AIMP queue's (`AIMPSkinFrameScheduler.measure`).
+    nonisolated static func measure(_ refit: Refit) -> Measure {
+        let skin = refit.skin
+        switch refit.kind {
+        case .shown(let natural):
+            return .shown(fitted: AIMPSkinRenderer.fittedSize(skin, form: refit.form, natural: natural, state: refit.state))
+        case .pages(let measuresStartWidth):
+            guard let form = skin.index.form(refit.form) else { return .none }
+            // As wide as what the pages now shown measure, side by side (Bento's 359-px track info
+            // page beside its 342-px deck, which declares no minimum of its own): not the least any
+            // page of theirs might need (ClassicPro's 346-px view, though its bottom bar's 503-px page
+            // is not shown).
+            let shown = AIMPSkinLayout(flow: AIMPSkinDataflow(skin: skin, host: .init(), state: refit.state)).size(form).width
+            let start = measuresStartWidth
+                ? AIMPSkinLayout(flow: AIMPSkinDataflow(skin: skin, host: .init(), state: .init())).size(form).width : nil
+            return .pages(natural: AIMPSkinRenderer.naturalSize(skin, form: refit.form, state: refit.state), shownWidth: shown,
+                          startWidth: start, fixedWidth: AIMPSkinRenderer.fixedWidth(skin, form: refit.form, state: refit.state))
+        }
+    }
+
+    /// Sizes the form by `measure`. A fixed form takes the size grown for what is shown, and back (a
+    /// form the user sizes is left). A form the user sizes, after a page turn: when the pages shown
+    /// change its natural size, it takes the new one's width (Bento's 346-px basic view, its wider
+    /// advanced one) and at least its height. False when nothing changed.
+    mutating func apply(_ measure: Measure) -> Bool {
+        switch measure {
+        case .none: return false
+        case .shown(let fitted):
+            guard edge == nil, fitted != canvas else { return false }
+            canvas = fitted
+            return true
+        case .pages(let natural, let shown, let start, let fixed):
+            guard edge != nil, var natural else { return false }
+            // A turn that leaves the width drawn as it was (a visualization's mode, a panel's page of
+            // the same size) leaves the window as the user sized it.
+            let before = shownWidth ?? start ?? shown
+            shownWidth = shown
+            // A panel shown or hidden down the window (Kantaris-Teyp's track-info and wave bars)
+            // moves its least height: the window grows by it, or gives it back.
+            let grown = natural.height - minimum.height
+            let widthMoved = shown != before || fixed != fixedWidth
+            guard widthMoved || grown != 0 else { return false }
+            if shown > 0 { natural.width = shown }
+            minimum = natural
+            fixedWidth = fixed
+            // A turn that moves only the least height keeps the width the user gave it.
+            canvas = clamped(CGSize(width: widthMoved ? natural.width : canvas.width, height: max(canvas.height + grown, natural.height)))
+            unmaximized = nil
+            return true
+        }
+    }
+
+    /// The largest the form grows: the skin's `SizeMaximal` where it gives one (Gilly's `VIS`,
+    /// 600×500), else four times the natural size; a side it locks, the natural one. Never less
+    /// than the natural size.
+    var maximum: CGSize {
+        func side(_ least: CGFloat, _ skin: CGFloat?, locked: Bool) -> CGFloat {
+            locked ? least : skin.flatMap { $0 > 0 ? max($0, least) : nil } ?? least * 4
+        }
+        return CGSize(width: side(minimum.width, skinMaximum?.width, locked: locksWidth),
+                      height: side(minimum.height, skinMaximum?.height, locked: locksHeight))
+    }
+
+    /// At least the natural size, at most `maximum`.
+    func clamped(_ size: CGSize) -> CGSize {
+        let most = maximum
+        return CGSize(width: fixedWidth ?? min(max(size.width, minimum.width), most.width).rounded(),
+                      height: min(max(size.height, minimum.height), most.height).rounded())
+    }
+
+    /// The edges a press at `point` sizes, for a form the user may size; `bounds` and `point` in
+    /// view points, `scale` view points per skin pixel.
+    func edges(at point: NSPoint, in bounds: NSRect, scale: CGFloat) -> (right: Bool, bottom: Bool)? {
+        guard let edge = edge.map({ $0 * scale }), bounds.contains(point) else { return nil }
+        let right = fixedWidth == nil && !locksWidth && point.x >= bounds.maxX - edge
+        let bottom = !locksHeight && point.y >= bounds.maxY - edge
+        return right || bottom ? (right, bottom) : nil
+    }
+
+    /// The canvas the sizing drag asks for with the pointer at `pointer` (screen points): grown
+    /// from the top-left corner, clamped; nil while no drag is under way or it asks for no change.
+    /// An edge the drag does not move keeps its size, and one it moves may stay as large as it
+    /// started (a maximized form, past `maximum`).
+    func dragged(to pointer: NSPoint, scale: CGFloat) -> CGSize? {
+        guard let drag else { return nil }
+        func limited(_ value: CGFloat, least: CGFloat, most: CGFloat, from start: CGFloat) -> CGFloat {
+            min(max(value, least), max(most, start)).rounded()
+        }
+        let most = maximum
+        var size = drag.size
+        if drag.right {
+            size.width = limited(size.width + (pointer.x - drag.start.x) / scale, least: minimum.width, most: most.width, from: drag.size.width)
+        }
+        if drag.bottom {
+            size.height = limited(size.height - (pointer.y - drag.start.y) / scale, least: minimum.height, most: most.height, from: drag.size.height)
+        }
+        if let fixedWidth { size.width = fixedWidth }
+        return size == canvas ? nil : size
+    }
+
+    /// Fills `screen` (a visible frame, points) at `scale` from its top-left corner, or goes back to
+    /// the size and place before, as a window maximized and restored does. `topLeft` is where the
+    /// window's top-left corner is now; returns where it goes.
+    mutating func toggleMaximized(screen: CGRect, scale: CGFloat, from topLeft: NSPoint) -> NSPoint {
+        if let restore = unmaximized {
+            unmaximized = nil
+            canvas = clamped(restore)
+            defer { unmaximizedTopLeft = nil }
+            return unmaximizedTopLeft ?? topLeft
+        }
+        unmaximized = canvas
+        unmaximizedTopLeft = topLeft
+        canvas = CGSize(width: fixedWidth ?? max(minimum.width, (screen.width / scale).rounded(.down)),
+                        height: max(minimum.height, (screen.height / scale).rounded(.down)))
+        // A form the skin bounds fills the screen only as far as the skin lets it grow.
+        if skinMaximum != nil { canvas = clamped(canvas) }
+        return NSPoint(x: screen.minX, y: screen.maxY)
+    }
+}
